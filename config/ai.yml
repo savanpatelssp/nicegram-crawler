@@ -1,0 +1,8 @@
+provider: openai_compatible
+model: deepseek/deepseek-v4-flash-0731
+base_url: https://openrouter.ai/api/v1
+request_timeout_seconds: 90
+max_retries: 2
+analysis:
+  require_evidence_for_confirmed_claims: true
+  allow_unverified_changelog_claims: false

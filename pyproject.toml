@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "nicegram-crawler"
+version = "0.1.0"
+description = "A modular monitoring and change-intelligence foundation for Nicegram public resources."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { file = "LICENSE" }
+authors = [{ name = "SP NET INC" }]
+dependencies = ["alembic>=1.14,<2", "httpx>=0.28,<1", "pydantic>=2.10,<3", "pydantic-settings>=2.7,<3", "PyYAML>=6.0,<7", "rich>=13.9,<15", "SQLAlchemy>=2.0.36,<3", "typer>=0.15,<1"]
+
+[project.scripts]
+nicegram-crawler = "nicegram_crawler.cli.main:app"
+
+[project.optional-dependencies]
+dev = ["mypy>=1.14,<2", "pytest>=8.3,<9", "pytest-asyncio>=0.25,<1", "ruff>=0.9,<1", "types-PyYAML>=6.0,<7"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/nicegram_crawler"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+packages = ["nicegram_crawler"]
+strict = true
+plugins = ["pydantic.mypy"]
+ignore_missing_imports = true

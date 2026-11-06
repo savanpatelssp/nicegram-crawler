@@ -1,0 +1,4 @@
+mode: DRY_RUN
+parse_mode: HTML
+max_attempts: 3
+max_delay_seconds: 30

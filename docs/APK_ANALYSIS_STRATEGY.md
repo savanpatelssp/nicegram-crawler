@@ -1,0 +1,9 @@
+# APK analysis strategy
+
+The APK pipeline treats downloaded archives as untrusted data. An explicit CLI download accepts a versioned official GitHub release URL, follows only approved GitHub release asset hosts, enforces a configurable byte cap (256 MiB by default), verifies the supplied API SHA-256 when available, and streams to a unique private temporary directory. The CLI removes that directory after inspection. No APK was downloaded during this implementation.
+
+Inspection hashes the file incrementally and reads ZIP metadata without extracting files. It rejects absolute paths, `.`/`..` traversal, duplicate member names, symbolic-link entries, more than 100,000 entries, declared uncompressed size over 2 GB, and a manifest entry over 2 MB. It inventories `res/`, `assets/`, DEX files, native libraries, and the manifest. A textual XML manifest is parsed for package, version, version code, and permissions. Binary Android XML is reported as binary unless an available external parser can provide metadata.
+
+The tool check detects `apkanalyzer`, `aapt`, `aapt2`, `apksigner`, `apktool`, `jadx`, and `keytool`. If installed, the inspector calls `apkanalyzer` for application ID/version name/version code, `aapt dump badging`, and `apksigner verify --print-certs`, each with a 30-second timeout. It does not invoke APKTool, JADX, or keytool. Tool absence or failure leaves fields unknown; it does not invalidate the digest or ZIP inventory.
+
+No application code is installed, loaded, executed, or extracted. Android parsing tools still process hostile input and should be run in an isolated environment for sensitive deployments. A changed hash proves only that the artifact bytes differ. A meaningful functionality or security conclusion needs corroborating source/resource evidence and a linked claim.

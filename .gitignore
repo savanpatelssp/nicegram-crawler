@@ -1,0 +1,36 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Python environments
+.venv/
+.venv.backup/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Python tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local data and databases
+data/**
+!data/.gitkeep
+backups/
+*.db
+*.sqlite
+*.sqlite3
+
+# Downloaded binaries and temporary files
+*.apk
+*.aab
+*.part
+
+# Build artifacts
+dist/
+build/
+
+# macOS
+.DS_Store

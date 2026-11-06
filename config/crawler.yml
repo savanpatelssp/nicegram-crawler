@@ -1,0 +1,15 @@
+project:
+  name: Nicegram Crawler
+  owner: SP NET INC
+storage:
+  snapshot_dir: data/snapshots
+  database_url: sqlite:///data/nicegram-crawler.db
+logging:
+  level: INFO
+  format: json
+monitoring:
+  enabled: true
+  platform: all
+  max_concurrency: 3
+  request_timeout_seconds: 20
+  max_github_pages: 3

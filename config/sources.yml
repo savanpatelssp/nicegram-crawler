@@ -1,0 +1,47 @@
+# Sources verified during the 2026-11-05 discovery pass. Keep low-frequency,
+# public-only collection; source permissions and availability must be rechecked.
+sources:
+  - id: nicegram-android-github
+    name: Nicegram Android repository
+    platform: android
+    collector_type: github_repository
+    url: https://github.com/nicegram/Nicegram-Android
+    enabled: true
+    poll_interval_seconds: 21600
+  - id: nicegram-ios-github
+    name: Nicegram iOS repository
+    platform: ios
+    collector_type: github_repository
+    url: https://github.com/Nicegram/Nicegram-iOS
+    enabled: true
+    poll_interval_seconds: 21600
+  - id: nicegram-ios-app-store
+    name: Nicegram iOS App Store listing
+    platform: ios
+    collector_type: app_store
+    url: https://apps.apple.com/us/app/nicegram-dual-telegram-x-ai/id1608870673
+    enabled: true
+    poll_interval_seconds: 21600
+    options:
+      country: us
+  - id: nicegram-homepage
+    name: Nicegram homepage
+    platform: website
+    collector_type: website
+    url: https://nicegram.me/
+    enabled: true
+    poll_interval_seconds: 86400
+  - id: nicegram-download-page
+    name: Nicegram download page
+    platform: website
+    collector_type: website
+    url: https://nicegram.me/download
+    enabled: true
+    poll_interval_seconds: 86400
+  - id: nicegram-apk-announcements
+    name: Nicegram APK announcements (public preview)
+    platform: telegram
+    collector_type: website
+    url: https://t.me/s/nicegram_apk
+    enabled: true
+    poll_interval_seconds: 21600
