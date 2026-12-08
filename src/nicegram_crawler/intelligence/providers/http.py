@@ -86,8 +86,35 @@ class JSONHTTPProvider(ABC):
                             )
                             continue
                     if response.status_code >= 400:
+                        detail = ""
+                        try:
+                            error_payload = response.json()
+                            error = error_payload.get("error")
+                            if isinstance(error, dict):
+                                candidate = (
+                                    error.get("message")
+                                    or error.get("code")
+                                    or error.get("type")
+                                )
+                            elif isinstance(error, str):
+                                candidate = error
+                            else:
+                                candidate = error_payload.get("message")
+
+                            if isinstance(candidate, str):
+                                detail = " ".join(candidate.split())
+                                if self.api_key:
+                                    detail = detail.replace(
+                                        self.api_key, "[REDACTED]"
+                                    )
+                                detail = detail[:400]
+                        except ValueError:
+                            pass
+
+                        suffix = f": {detail}" if detail else ""
                         raise AIProviderError(
-                            f"{self.provider_id} returned HTTP {response.status_code}."
+                            f"{self.provider_id} returned HTTP "
+                            f"{response.status_code}{suffix}."
                         )
                     payload = response.json()
                     if not isinstance(payload, dict):

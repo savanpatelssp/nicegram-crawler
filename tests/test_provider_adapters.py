@@ -118,6 +118,36 @@ async def test_provider_error_does_not_echo_credential() -> None:
 
 
 @pytest.mark.asyncio
+async def test_provider_error_reports_sanitized_api_detail() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Invalid request using fixture-secret"
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = create_provider(
+            "openai_compatible",
+            "fixture-model",
+            api_key="fixture-secret",
+            base_url="https://llm.example.test/v1",
+            client=client,
+        )
+        with pytest.raises(AIProviderError) as exc_info:
+            await provider.generate_text("test prompt", RequestOptions(max_retries=0))
+
+    message = str(exc_info.value)
+    assert "HTTP 400" in message
+    assert "Invalid request" in message
+    assert "[REDACTED]" in message
+    assert "fixture-secret" not in message
+
+
+@pytest.mark.asyncio
 async def test_openrouter_structured_request_uses_exact_model_and_persists_cost() -> None:
     requests: list[httpx.Request] = []
 
