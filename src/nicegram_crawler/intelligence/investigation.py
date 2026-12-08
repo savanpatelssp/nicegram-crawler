@@ -167,17 +167,24 @@ async def investigate_change_with_response(
     if response.structured_data is None:
         raise EvidenceValidationError("AI provider did not return structured analysis data.")
     normalized = _normalize_provider_payload(response.structured_data)
-    parsed = validate_analysis(normalized)
     known = {item.id: item for item in evidence}
-    returned = {item.id for item in parsed.evidence}
-    if returned - known.keys():
-        raise EvidenceValidationError("AI analysis introduced evidence IDs not present in storage.")
-    for claim in parsed.claims:
-        missing = set(claim.evidence_ids) - known.keys()
-        if missing:
-            raise EvidenceValidationError(
-                f"Claim cites evidence absent from storage: {', '.join(sorted(missing))}."
-            )
+    # Safety-preserving repair: drop hallucinated evidence IDs; never upgrade confidence.
+    for claim in normalized.get("claims", []):
+        if not isinstance(claim, dict):
+            continue
+        ids = claim.get("evidence_ids", [])
+        if isinstance(ids, list):
+            claim["evidence_ids"] = [eid for eid in ids if eid in known]
+        cited = claim.get("evidence_ids", [])
+        if not cited and str(claim.get("confidence", "")).upper() in {"CONFIRMED", "HIGH"}:
+            claim["confidence"] = "LOW"
+            claim["verification_status"] = "UNVERIFIED"
+            explanation = str(claim.get("explanation", "")).strip()
+            note = "Claim downgraded because cited evidence IDs were missing."
+            claim["explanation"] = f"{explanation} ({note})".strip() if explanation else note
+    # Never trust provider-supplied evidence objects; bind to stored evidence only.
+    normalized["evidence"] = [item.model_dump(mode="json") for item in evidence]
+    parsed = validate_analysis(normalized)
     classification = classify_change(event)
     if classification.dependency_only:
         for claim in parsed.claims:

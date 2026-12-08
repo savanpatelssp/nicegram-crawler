@@ -13,6 +13,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from nicegram_crawler.core.exceptions import DatabaseError, NotificationError
+import re
+
+_SECRET_RE = re.compile(r"(?i)(token|secret|password|api[_-]?key|authorization|bearer)\s*[:=]?\s*[^\s]+")
+
 from nicegram_crawler.database.models import (
     ChangelogReport,
     NotificationDelivery,
@@ -185,6 +189,10 @@ class TelegramPublisher:
                 client.close()
 
 
+
+def _sanitize_error(value: str) -> str:
+    redacted = _SECRET_RE.sub("[REDACTED]", value)
+    return " ".join(redacted.split())
 class PublicationService:
     """Record each (event, channel, target) once through one centralized publisher."""
 
@@ -278,8 +286,10 @@ class PublicationService:
             object_ref = f"report:{report_id}"
         elif pipeline_run_id is not None:
             object_ref = f"pipeline_run:{pipeline_run_id}"
-        else:
+        elif security_finding_id is not None:
             object_ref = f"security_finding:{security_finding_id}"
+        else:
+            object_ref = f"notification:{notification_key}"
         if channel == "telegram" and part_index == 0 and notification_key is None:
             # Keep existing single-channel idempotency keys stable for compatibility.
             key_input = f"telegram\0{target}\0{object_ref}".encode()
@@ -401,7 +411,12 @@ class PublicationService:
         except Exception as exc:
             status = "FAILED"
             external_id = None
-            error_summary = f"Telegram delivery failed ({type(exc).__name__})."
+            detail = str(exc).strip()
+            if isinstance(exc, NotificationError) and detail:
+                detail = _sanitize_error(detail)[:240]
+            else:
+                detail = type(exc).__name__
+            error_summary = f"Telegram delivery failed: {detail}"
             delivered_at = None
         attempt_count = 0 if dry_run else max(1, int(getattr(publisher, "last_attempt_count", 1)))
         row.attempt_count += attempt_count

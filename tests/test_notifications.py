@@ -406,7 +406,7 @@ def test_failed_delivery_is_recorded_and_retried_on_the_same_row(session: Sessio
 
     publisher = FailThenSucceed()
     service = PublicationService(live_publisher=publisher)
-    with pytest.raises(NotificationError, match="delivery failed"):
+    with pytest.raises(NotificationError, match="Telegram delivery failed"):
         service.publish_once(
             session,
             event_id="retry-event",
