@@ -44,13 +44,8 @@ from nicegram_crawler.intelligence.providers.base import AIProvider, RequestOpti
 from nicegram_crawler.intelligence.review import ReportWorkflowService
 from nicegram_crawler.monitoring import CrawlEngine, CrawlRunResult
 from nicegram_crawler.monitoring.apk import APKInspection, get_cached_official_apk, inspect_apk
-from nicegram_crawler.notifications.formatter import format_channel_message
-from nicegram_crawler.notifications.publisher import (
-    PublicationService,
-    RetryPolicy,
-    TelegramPublisher,
-)
-from nicegram_crawler.notifications.routing import Channel, ChannelRouter
+from nicegram_crawler.notifications.dispatch import NotificationDispatcher
+from nicegram_crawler.notifications.routing import Channel
 from nicegram_crawler.snapshots.storage import sha256_file
 
 LOGGER = logging.getLogger(__name__)
@@ -110,6 +105,9 @@ class AutomaticReleasePipeline:
         run_error: str | None = None
         partial = False
         heartbeat_task: asyncio.Task[None] | None = None
+        pipeline_started = False
+        summary: dict[str, Any] = {}
+        dispatcher = _build_notification_dispatcher(settings, self.config_dir)
         try:
             with factory() as session:
                 if not _acquire_lease(session, owner_id):
@@ -117,15 +115,61 @@ class AutomaticReleasePipeline:
                         "Another release-intelligence worker is already active."
                     )
                 cutoff = _start_pipeline_run(session, run_id)
+                pipeline_started = True
+                _notify_pipeline(
+                    factory,
+                    dispatcher,
+                    run_id=run_id,
+                    notification_key="pipeline_started",
+                    title="Pipeline started",
+                    body=f"Pipeline run: {run_id}",
+                    status="PENDING",
+                )
             heartbeat_task = asyncio.create_task(_lease_heartbeat(factory, owner_id))
             LOGGER.info("pipeline cycle started", extra={"crawl_id": run_id})
 
             try:
                 crawl_result = await self.crawler.run(force=force)
+                crawl_status = (
+                    "WARNING" if crawl_result.failed or crawl_result.skipped else "SUCCEEDED"
+                )
+                _notify_pipeline(
+                    factory,
+                    dispatcher,
+                    run_id=run_id,
+                    notification_key="crawl_completed",
+                    title="Crawl completed",
+                    body=(
+                        f"Crawl run: {crawl_result.run_id}\n"
+                        f"Sources: {crawl_result.total_sources}\n"
+                        f"Succeeded: {crawl_result.succeeded}\n"
+                        f"Failed: {crawl_result.failed}\n"
+                        f"Skipped: {crawl_result.skipped}\n"
+                        f"Changes: {crawl_result.changes}"
+                    ),
+                    status=crawl_status,
+                    warnings=(
+                        (f"{crawl_result.failed} source(s) failed.",) if crawl_result.failed else ()
+                    )
+                    + (
+                        (f"{crawl_result.skipped} source(s) were skipped.",)
+                        if crawl_result.skipped
+                        else ()
+                    ),
+                )
             except Exception as exc:
                 run_error = f"Source monitoring failed ({type(exc).__name__})."
                 partial = True
                 LOGGER.error(run_error, extra={"crawl_id": run_id})
+                _notify_pipeline(
+                    factory,
+                    dispatcher,
+                    run_id=run_id,
+                    notification_key="crawl_failed",
+                    title="Crawl failed",
+                    body=f"Source collection stopped with {type(exc).__name__}.",
+                    status="FAILED",
+                )
 
             _renew_lease(factory, owner_id)
             with factory() as session:
@@ -155,9 +199,24 @@ class AutomaticReleasePipeline:
                         queued_jobs += 1
                     queued_jobs += _enqueue_release_event_jobs(session, release_row)
                     session.commit()
+            try:
+                _notify_collected_events(factory, dispatcher, cutoff)
+            except Exception as exc:
+                LOGGER.warning(
+                    "Collected-event notifications were skipped (%s).", type(exc).__name__
+                )
             with factory() as session:
                 queued_jobs += _enqueue_recent_event_jobs(session, cutoff)
                 session.commit()
+            _notify_pipeline(
+                factory,
+                dispatcher,
+                run_id=run_id,
+                notification_key="jobs_queued",
+                title="Pipeline jobs queued",
+                body=f"New durable jobs queued: {queued_jobs}",
+                status="INFO",
+            )
 
             provider, options, provider_error = self._configured_provider()
             if provider_error:
@@ -173,17 +232,43 @@ class AutomaticReleasePipeline:
                         break
                     job_id = job.id
                     job_kind = job.kind
+                    job_attempt = job.attempt_count
                     session.commit()
+                if job_attempt > 1:
+                    _notify_pipeline(
+                        factory,
+                        dispatcher,
+                        run_id=run_id,
+                        notification_key=f"job_retry:{job_id}:{job_attempt}",
+                        title="Pipeline job retried",
+                        body=(
+                            f"Job type: {job_kind}\n"
+                            f"Job: {job_id}\n"
+                            f"Attempt: {job_attempt} of {MAX_JOB_ATTEMPTS}"
+                        ),
+                        status="WARNING",
+                    )
                 try:
                     if job_kind == EVENT_ANALYSIS:
                         assert provider is not None
-                        await self._process_event_job(factory, job_id, provider, options)
+                        await self._process_event_job(
+                            factory, job_id, provider, options, dispatcher
+                        )
                     elif job_kind == RELEASE_REPORT:
-                        created = self._process_release_job(factory, job_id)
+                        created = self._process_release_job(factory, job_id, dispatcher)
                         reports_created += int(created)
                     else:
                         raise CrawlerError("Unknown automatic pipeline job type.")
                     _finish_job(factory, job_id, status="SUCCEEDED")
+                    _notify_pipeline(
+                        factory,
+                        dispatcher,
+                        run_id=run_id,
+                        notification_key=f"job_completed:{job_id}",
+                        title="Pipeline job completed",
+                        body=f"Job type: {job_kind}\nJob: {job_id}\nStatus: completed",
+                        status="SUCCEEDED",
+                    )
                     processed_jobs += 1
                     LOGGER.info(
                         "pipeline job completed",
@@ -191,10 +276,40 @@ class AutomaticReleasePipeline:
                     )
                 except Exception as exc:
                     partial = True
-                    safe_error = f"Pipeline job failed ({type(exc).__name__})."
+                    detail = (
+                        str(exc)
+                        if isinstance(exc, AIProviderError)
+                        else type(exc).__name__
+                    )
+                    safe_error = (
+                        f"Pipeline job failed ({type(exc).__name__}): {detail}"
+                    )
                     _fail_job(factory, job_id, safe_error)
                     run_error = run_error or safe_error
                     processed_jobs += 1
+                    retry_scheduled = job_attempt < MAX_JOB_ATTEMPTS
+                    _notify_pipeline(
+                        factory,
+                        dispatcher,
+                        run_id=run_id,
+                        notification_key=(
+                            f"job_retry_scheduled:{job_id}:{job_attempt}"
+                            if retry_scheduled
+                            else f"job_failed:{job_id}:{job_attempt}"
+                        ),
+                        title=(
+                            "Pipeline job retry scheduled"
+                            if retry_scheduled
+                            else "Pipeline job failed"
+                        ),
+                        body=(
+                            f"Job type: {job_kind}\n"
+                            f"Job: {job_id}\n"
+                            f"Attempt: {job_attempt} of {MAX_JOB_ATTEMPTS}\n"
+                            f"Failure type: {type(exc).__name__}"
+                        ),
+                        status="WARNING" if retry_scheduled else "FAILED",
+                    )
                     LOGGER.warning(
                         safe_error,
                         extra={"crawl_id": run_id, "job_id": job_id},
@@ -217,6 +332,22 @@ class AutomaticReleasePipeline:
                 "reports_created": reports_created,
             }
             _finish_pipeline_run(factory, run_id, status, summary, run_error)
+            _notify_pipeline(
+                factory,
+                dispatcher,
+                run_id=run_id,
+                notification_key=f"pipeline_{status.lower()}",
+                title=f"Pipeline {status.lower()}",
+                body=(
+                    f"Sources: {summary['sources']} · failed: {summary['crawl_failed']} · "
+                    f"skipped: {summary['crawl_skipped']}\n"
+                    f"Jobs queued: {queued_jobs} · processed: {processed_jobs} · "
+                    f"pending: {pending_jobs} · failed: {failed_jobs}\n"
+                    f"Reports generated: {reports_created}"
+                ),
+                status=status,
+                warnings=(run_error,) if run_error else (),
+            )
             return PipelineRunResult(
                 run_id,
                 status,
@@ -226,6 +357,26 @@ class AutomaticReleasePipeline:
                 reports_created,
                 run_error,
             )
+        except Exception as exc:
+            if pipeline_started:
+                safe_error = f"Pipeline cycle failed ({type(exc).__name__})."
+                _finish_pipeline_run(
+                    factory,
+                    run_id,
+                    "FAILED",
+                    {"error_type": type(exc).__name__},
+                    safe_error,
+                )
+                _notify_pipeline(
+                    factory,
+                    dispatcher,
+                    run_id=run_id,
+                    notification_key="pipeline_failed",
+                    title="Pipeline failed",
+                    body=safe_error,
+                    status="FAILED",
+                )
+            raise
         finally:
             if heartbeat_task is not None:
                 heartbeat_task.cancel()
@@ -490,22 +641,67 @@ class AutomaticReleasePipeline:
         job_id: str,
         provider: AIProvider,
         options: RequestOptions,
+        dispatcher: NotificationDispatcher | None,
     ) -> None:
         with factory() as session:
             job = session.get(PipelineJob, job_id)
             if job is None or not job.event_id:
                 raise CrawlerError("Queued event-analysis job is missing its event reference.")
-            already_succeeded = session.scalar(
-                select(AIAnalysis.id).where(
+            analysis_row = session.scalar(
+                select(AIAnalysis)
+                .where(
                     AIAnalysis.event_id == job.event_id,
                     AIAnalysis.status == "SUCCEEDED",
                 )
+                .order_by(AIAnalysis.created_at.desc())
+                .limit(1)
             )
-            if already_succeeded:
-                return
-            await analyze_and_store(session, job.event_id, provider, options=options)
+            if analysis_row is None:
+                analysis, analysis_row = await analyze_and_store(
+                    session, job.event_id, provider, options=options
+                )
+            else:
+                analysis = AnalysisResponse.model_validate(analysis_row.output_json)
+            if dispatcher is not None:
+                event = session.get(ChangeEventRecord, job.event_id)
+                if event is not None:
+                    claims = [
+                        (
+                            f"• {claim.statement} [{claim.confidence.value}]\n"
+                            f"  Evidence: {', '.join(claim.evidence_ids) or 'none'}"
+                        )
+                        for claim in analysis.claims
+                    ]
+                    evidence_refs = tuple(
+                        dict.fromkeys(
+                            evidence_id
+                            for claim in analysis.claims
+                            for evidence_id in claim.evidence_ids
+                        )
+                    )[:20]
+                    dispatcher.send(
+                        session,
+                        channel=Channel.INTELLIGENCE,
+                        title="AI investigation completed",
+                        body=(
+                            f"Event: {event.category} · {event.platform}\n"
+                            f"Summary: {analysis.summary}\n"
+                            + "\n".join(claims or ["No evidence-backed claims were returned."])
+                        ),
+                        notification_key="ai_analysis_completed",
+                        event_id=event.id,
+                        source_url=event.current_artifact_ref,
+                        evidence_refs=evidence_refs,
+                        status="SUCCEEDED",
+                        occurred_at=analysis_row.created_at,
+                    )
 
-    def _process_release_job(self, factory: sessionmaker[Session], job_id: str) -> bool:
+    def _process_release_job(
+        self,
+        factory: sessionmaker[Session],
+        job_id: str,
+        dispatcher: NotificationDispatcher | None,
+    ) -> bool:
         with factory() as session:
             job = session.get(PipelineJob, job_id)
             if job is None or not job.release_id:
@@ -526,6 +722,28 @@ class AutomaticReleasePipeline:
                     session, platform=release.platform, version=release.version
                 )
                 report, limitations = _generate_release_report(session, release, previous)
+                session.commit()
+                if dispatcher is not None:
+                    report_summary = str(report.report_json.get("summary", "No summary available."))
+                    dispatcher.send(
+                        session,
+                        channel=Channel.SYSTEM_LOGS,
+                        title="Release report generated",
+                        body=(
+                            f"Platform: {release.platform}\n"
+                            f"Version: {release.version}\n"
+                            f"Report status: {report.workflow_status}\n"
+                            f"Evidence-backed summary: {report_summary}"
+                        ),
+                        notification_key="release_report_generated",
+                        report_id=report.id,
+                        source_url=release.source_url,
+                        status="SUCCEEDED",
+                        warnings=tuple(limitations),
+                    )
+                    self._notify_report_generated_for_review(
+                        session, dispatcher, release, previous, report, limitations
+                    )
             else:
                 raw_limitations = report.report_json.get("limitations", [])
                 limitations = [item for item in raw_limitations if isinstance(item, str)]
@@ -534,14 +752,70 @@ class AutomaticReleasePipeline:
                     session, report.id, actor="automatic-pipeline"
                 )
             session.commit()
-            self._notify_review_desk(session, release, previous, report, limitations)
+            if dispatcher is not None:
+                self._notify_review_desk(
+                    session, dispatcher, release, previous, report, limitations
+                )
             job.report_id = report.id
             session.commit()
             return created
 
+    def _notify_report_generated_for_review(
+        self,
+        session: Session,
+        dispatcher: NotificationDispatcher,
+        release: Release,
+        previous: Release | None,
+        report: ChangelogReport,
+        limitations: Sequence[str],
+    ) -> None:
+        claims_data = report.report_json.get("claims", [])
+        claims: list[str] = []
+        references: list[str] = []
+        if isinstance(claims_data, list):
+            for claim in claims_data:
+                if not isinstance(claim, dict):
+                    continue
+                statement = claim.get("statement")
+                evidence_ids = claim.get("evidence_ids", [])
+                if not isinstance(statement, str):
+                    continue
+                confidence = str(claim.get("confidence", "UNKNOWN"))
+                refs = [item for item in evidence_ids if isinstance(item, str)] if isinstance(
+                    evidence_ids, list
+                ) else []
+                references.extend(refs)
+                claims.append(
+                    f"• {statement} [{confidence}]\n  Evidence: {', '.join(refs) or 'none'}"
+                )
+        body = "\n\n".join(
+            (
+                f"Comparison: {previous.version if previous else 'previous release unavailable'} "
+                f"→ {release.version}",
+                str(report.report_json.get("summary", "No summary available.")),
+                "Evidence summary:\n" + "\n".join(claims or ["No evidence-backed claims yet."]),
+            )
+        )
+        warnings = tuple(limitations)
+        if not report.report_json.get("evidence_sufficient"):
+            warnings += ("Evidence is insufficient; approval and public publishing are blocked.",)
+        dispatcher.send(
+            session,
+            channel=Channel.REVIEW_DESK,
+            title=f"New release report generated · {release.version}",
+            body=body,
+            notification_key="report_generated",
+            report_id=report.id,
+            source_url=release.source_url,
+            evidence_refs=tuple(dict.fromkeys(references))[:20],
+            status="PENDING",
+            warnings=warnings,
+        )
+
     def _notify_review_desk(
         self,
         session: Session,
+        dispatcher: NotificationDispatcher,
         release: Release,
         previous: Release | None,
         report: ChangelogReport,
@@ -549,14 +823,6 @@ class AutomaticReleasePipeline:
     ) -> None:
         if report.workflow_status not in {"PENDING_REVIEW", "REJECTED", "APPROVED", "PUBLISHED"}:
             return
-        settings = load_runtime_settings(self.config_dir)
-        telegram_config = load_telegram_config(self.config_dir)
-        route = ChannelRouter(settings).resolve(Channel.REVIEW_DESK)
-        live_notification = telegram_config.mode == "ENABLED"
-        if live_notification and not settings.telegram_bot_token:
-            raise CrawlerError(
-                "Review Desk notifications are enabled but TELEGRAM_BOT_TOKEN is not configured."
-            )
         previous_version = previous.version if previous else "previous release unavailable"
         claims = report.report_json.get("claims", [])
         findings: list[str] = []
@@ -589,41 +855,182 @@ class AutomaticReleasePipeline:
         warnings = list(limitations)
         if not report.report_json.get("evidence_sufficient"):
             warnings.append("Evidence is insufficient; approval and public publishing are blocked.")
-        message = format_channel_message(
-            Channel.REVIEW_DESK,
-            f"Review requested · report {report.id}",
-            body,
+        dispatcher.send(
+            session,
+            channel=Channel.REVIEW_DESK,
+            title=f"Report submitted for review · {report.id}",
+            body=body,
+            notification_key="report_submitted_for_review",
+            report_id=report.id,
             source_url=release.source_url,
             evidence_refs=tuple(dict.fromkeys(references))[:20],
-            warnings=warnings,
+            warnings=tuple(warnings),
             status="PENDING_REVIEW",
         )
-        # The automatic worker only records dry-run delivery intents. Public publication
-        # remains a separate, explicitly invoked human operation.
-        service = PublicationService(
-            retry_policy=RetryPolicy(
-                max_attempts=telegram_config.max_attempts,
-                max_delay_seconds=telegram_config.max_delay_seconds,
-            ),
-            live_publisher=(
-                TelegramPublisher(settings.telegram_bot_token)
-                if live_notification and settings.telegram_bot_token
-                else None
-            ),
+
+
+def _build_notification_dispatcher(
+    settings: Any, config_dir: Path
+) -> NotificationDispatcher | None:
+    try:
+        return NotificationDispatcher.from_settings(
+            settings, load_telegram_config(config_dir)
         )
-        deliveries = service.publish_parts(
-            session,
-            report_id=report.id,
-            route_channel=Channel.REVIEW_DESK,
-            target=route.target,
-            messages=message,
-            dry_run=not live_notification,
-            confirmed=live_notification,
+    except Exception as exc:
+        LOGGER.warning(
+            "Internal Telegram notifications are unavailable.",
+            extra={"error_type": type(exc).__name__},
         )
-        if any(delivery.status == "PENDING" for delivery in deliveries):
-            raise CrawlerError(
-                "A Review Desk delivery is already pending reconciliation; automatic retry stopped."
+        return None
+
+
+def _notify_pipeline(
+    factory: sessionmaker[Session],
+    dispatcher: NotificationDispatcher | None,
+    *,
+    run_id: str,
+    notification_key: str,
+    title: str,
+    body: str,
+    status: str,
+    warnings: tuple[str, ...] = (),
+) -> None:
+    if dispatcher is None:
+        return
+    try:
+        with factory() as session:
+            dispatcher.send(
+                session,
+                channel=Channel.SYSTEM_LOGS,
+                title=title,
+                body=body,
+                notification_key=notification_key,
+                pipeline_run_id=run_id,
+                status=status,
+                warnings=warnings,
             )
+    except Exception as exc:
+        LOGGER.warning("Pipeline lifecycle notification was skipped (%s).", type(exc).__name__)
+
+
+def _notify_collected_events(
+    factory: sessionmaker[Session],
+    dispatcher: NotificationDispatcher | None,
+    cutoff: datetime,
+) -> None:
+    if dispatcher is None:
+        return
+    with factory() as session:
+        events = list(
+            session.scalars(
+                select(ChangeEventRecord)
+                .where(
+                    ChangeEventRecord.created_at >= cutoff,
+                    ChangeEventRecord.status != "IGNORED",
+                )
+                .order_by(ChangeEventRecord.created_at, ChangeEventRecord.id)
+            ).all()
+        )
+        for event in events:
+            release_version: str | None = None
+            for item in event.added_items:
+                if isinstance(item, dict) and isinstance(item.get("version"), str):
+                    release_version = item["version"]
+                    break
+            is_release = event.category.endswith("_RELEASE_DETECTED")
+            source = session.get(Source, event.source_id)
+            source_title = source.name if source else event.source_id
+            title = (
+                f"New {event.platform} release {release_version or 'detected'}"
+                if is_release
+                else f"Source change detected · {source_title}"
+            )
+            body = (
+                f"Platform: {event.platform}\n"
+                f"Category: {event.category}\n"
+                f"Detected: {_utc(event.detected_at).strftime('%Y-%m-%d %H:%M UTC')}\n"
+                f"Added: {len(event.added_items)} · modified: {len(event.modified_items)} · "
+                f"removed: {len(event.removed_items)}"
+            )
+            source_url = event.current_artifact_ref
+            if not source_url and event.evidence_refs:
+                first_ref = next(
+                    (
+                        item.removeprefix("evidence:")
+                        for item in event.evidence_refs
+                        if item.startswith("evidence:")
+                    ),
+                    None,
+                )
+                evidence = session.get(EvidenceRecord, first_ref) if first_ref else None
+                source_url = evidence.uri if evidence else None
+            dispatcher.send(
+                session,
+                channel=Channel.INTELLIGENCE,
+                title=title,
+                body=body,
+                notification_key="release_detected" if is_release else "source_change_detected",
+                event_id=event.id,
+                source_url=source_url,
+                evidence_refs=tuple(event.evidence_refs[:20]),
+                status="INFO",
+                occurred_at=event.detected_at,
+            )
+            suspicious_paths = _security_relevant_paths(event)
+            if suspicious_paths:
+                dispatcher.send(
+                    session,
+                    channel=Channel.WATCHTOWER,
+                    title="Potentially security-relevant source change",
+                    body=(
+                        f"Platform: {event.platform}\n"
+                        f"Matched paths: {', '.join(suspicious_paths[:10])}\n"
+                        "This path-based signal requires human verification and does not establish "
+                        "a vulnerability."
+                    ),
+                    notification_key="suspicious_source_change",
+                    event_id=event.id,
+                    source_url=source_url,
+                    evidence_refs=tuple(event.evidence_refs[:20]),
+                    status="WARNING",
+                    warnings=("Path indicators alone do not confirm a security issue.",),
+                    occurred_at=event.detected_at,
+                )
+
+
+def _security_relevant_paths(event: ChangeEventRecord) -> list[str]:
+    security_terms = (
+        "security",
+        "crypto",
+        "certificate",
+        "tls",
+        "signing",
+        "keystore",
+        "permission",
+        "androidmanifest.xml",
+        "info.plist",
+        "network_security_config",
+        "auth",
+    )
+    values = [*event.added_items, *event.modified_items, *event.removed_items]
+    paths: set[str] = set()
+
+    def visit(value: Any, *, path_field: bool = False) -> None:
+        if isinstance(value, str):
+            if path_field and any(term in value.casefold() for term in security_terms):
+                paths.add(value[:240])
+            return
+        if isinstance(value, dict):
+            for key, child in value.items():
+                visit(child, path_field=key.casefold() in {"path", "filename", "file"})
+            return
+        if isinstance(value, list):
+            for child in value:
+                visit(child, path_field=path_field)
+
+    for value in values:
+        visit(value)
+    return sorted(paths)
 
 
 def _configured_previous_release_query(session: Session, release: Release) -> Release | None:
