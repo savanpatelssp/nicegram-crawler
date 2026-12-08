@@ -49,6 +49,8 @@ def test_alembic_initial_schema_and_sqlite_foreign_keys(tmp_path: Path, monkeypa
         }
         assert delivery_columns["event_id"]["nullable"] is True
         assert delivery_columns["report_id"]["nullable"] is True
+        assert delivery_columns["pipeline_run_id"]["nullable"] is True
+        assert delivery_columns["security_finding_id"]["nullable"] is True
         assert delivery_columns["attempt_count"]["nullable"] is False
         report_columns = {
             column["name"]: column for column in inspect(engine).get_columns("changelog_reports")
@@ -79,6 +81,10 @@ def test_alembic_initial_schema_and_sqlite_foreign_keys(tmp_path: Path, monkeypa
             foreign_key["referred_table"] == "changelog_reports"
             for foreign_key in inspect(engine).get_foreign_keys("notification_deliveries")
         )
+        assert {
+            foreign_key["referred_table"]
+            for foreign_key in inspect(engine).get_foreign_keys("notification_deliveries")
+        } >= {"pipeline_runs", "security_findings"}
         with engine.connect() as connection:
             assert connection.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
     finally:
@@ -225,6 +231,6 @@ def test_review_content_hash_migration_preserves_existing_audit_history(
             "approved after source check",
             None,
         )
-        assert revision == "0008_dependency_inventory"
+        assert revision == "0009_notification_object_refs"
     finally:
         engine.dispose()

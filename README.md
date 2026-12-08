@@ -65,7 +65,7 @@ nicegram-crawler scheduler run --interval-seconds 3600
 
 The scheduler deduplicates events and jobs, retries transient work with bounded backoff, recovers expired leases, and records run/job status. New Android release APKs are inspected and compared with a prior APK only if that prior file is already in the verified cache. Reports contain user-friendly, technical, security, and developer views with evidence IDs and investigation limitations.
 
-The pipeline submits reports to `PENDING_REVIEW` and targets only `review_desk` for automated notifications. With the default `mode: DRY_RUN`, it stores a dry-run delivery record and makes no Telegram request. Review Desk notifications can be sent only if an operator sets `config/telegram.yml` to `ENABLED` and configures the bot token and Review Desk destination. The worker never publishes a public release changelog. Human approval and `nicegram-crawler telegram publish-approved-report REPORT_ID --confirm-live` remain separate. New review transitions are bound to the report content digest; editing submitted or approved content invalidates that transition.
+The pipeline routes lifecycle and report-generation notices to `system_logs`, releases, source changes, and completed investigations to `intelligence`, persisted security findings to `watchtower`, and report/review decisions to `review_desk`. `mode: DRY_RUN` controls public changelog publishing; the separate `internal_mode: DRY_RUN` controls internal notices. Neither mode sends Telegram messages by default, and enabling internal delivery never authorizes public release publication. The worker never publishes a public release changelog. Human approval and `nicegram-crawler telegram publish-approved-report REPORT_ID --confirm-live` remain separate. New review transitions are bound to the report content digest; editing submitted or approved content invalidates that transition.
 
 The manual event and changelog commands remain available:
 
@@ -106,7 +106,7 @@ nicegram-crawler apk download \
   --sha256 40d3bfd6ec202b7bfe65730a23ae55dcd733bda3515bbc6229008a54a811968
 ```
 
-Telegram defaults to `DRY_RUN`. `TELEGRAM_BOT_TOKEN` and the five named channel destination variables belong in the environment. Public release reports must pass through the local human review workflow before the separate `telegram publish-approved-report` command can send them. Live delivery also requires `mode: ENABLED` and `--confirm-live`. See [APK analysis](docs/APK_ANALYSIS_STRATEGY.md) and [Telegram publishing](docs/TELEGRAM_PUBLISHING.md) for channel setup and review commands.
+Telegram defaults to `DRY_RUN` for both public publishing and internal notifications. `TELEGRAM_BOT_TOKEN` and the five named channel destination variables belong in the environment. Public release reports must pass through the local human review workflow before the separate `telegram publish-approved-report` command can send them; a live public delivery also requires `mode: ENABLED`, `--confirm-live`, and a matching approval digest. Internal delivery has separate `internal_mode` configuration and cannot authorize public posts. See [APK analysis](docs/APK_ANALYSIS_STRATEGY.md) and [Telegram publishing](docs/TELEGRAM_PUBLISHING.md) for channel setup and review commands.
 
 Create and verify recovery archives; restore only into a new isolated directory:
 

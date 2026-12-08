@@ -287,8 +287,9 @@ class _FixtureProvider:
 
 
 class _FixtureCrawler:
-    def __init__(self, database_url: str) -> None:
+    def __init__(self, database_url: str, result: CrawlRunResult | None = None) -> None:
         self.database_url = database_url
+        self.result = result or CrawlRunResult("fixture-crawl", 2, 2, 0, 0, 2)
         self.calls = 0
 
     async def run(self, *, force: bool = False) -> CrawlRunResult:
@@ -326,7 +327,7 @@ class _FixtureCrawler:
                 session.commit()
         finally:
             engine.dispose()
-        return CrawlRunResult("fixture-crawl", 2, 2, 0, 0, 2)
+        return self.result
 
 
 def _write_config(config_dir: Path, database_url: str) -> None:
@@ -370,13 +371,16 @@ def test_automatic_provider_refuses_a_different_model(tmp_path: Path) -> None:
     assert "fallback" in error
 
 
-def test_pipeline_creates_four_views_and_only_dry_run_review_delivery(
+def test_pipeline_routes_events_and_creates_four_views_in_dry_run(
     tmp_path: Path, monkeypatch
 ) -> None:
     database_path = tmp_path / "pipeline.sqlite3"
     database_url = f"sqlite:///{database_path}"
     monkeypatch.setenv("DATABASE_URL", database_url)
     monkeypatch.setenv("TELEGRAM_CHANNEL_REVIEW_DESK_ID", "@fixture_review")
+    monkeypatch.setenv("TELEGRAM_CHANNEL_SYSTEM_LOGS_ID", "@fixture_system_logs")
+    monkeypatch.setenv("TELEGRAM_CHANNEL_WATCHTOWER_ID", "@fixture_watchtower")
+    monkeypatch.setenv("TELEGRAM_CHANNEL_INTELLIGENCE_ID", "@fixture_intelligence")
     monkeypatch.delenv("TELEGRAM_CHANNEL_CRAWLER_ID", raising=False)
     monkeypatch.delenv("TELEGRAM_CHANNEL_CHANGELOG_ID", raising=False)
     config_dir = tmp_path / "config"
@@ -414,12 +418,35 @@ def test_pipeline_creates_four_views_and_only_dry_run_review_delivery(
                 for view in ("user-friendly", "technical", "security", "developer"):
                     assert report.report_json["reports"][f"{view.replace('-', '_')}_markdown"]
             deliveries = list(session.scalars(select(NotificationDelivery)).all())
-            assert len(deliveries) == 2
-            assert all(delivery.channel == "review_desk" for delivery in deliveries)
-            assert all(delivery.target == "@fixture_review" for delivery in deliveries)
+            assert sum(delivery.channel == "review_desk" for delivery in deliveries) == 4
+            assert {delivery.channel for delivery in deliveries} >= {
+                "system_logs",
+                "intelligence",
+                "review_desk",
+            }
+            assert {delivery.target for delivery in deliveries} <= {
+                "@fixture_review",
+                "@fixture_system_logs",
+                "@fixture_watchtower",
+                "@fixture_intelligence",
+            }
             assert all(delivery.status == "DRY_RUN" for delivery in deliveries)
+            first_intelligence_deliveries = sum(
+                delivery.channel == "intelligence" for delivery in deliveries
+            )
             analyses = list(session.scalars(select(AIAnalysis)).all())
             assert len(analyses) == 2
+            analyzed_event_ids = {analysis.event_id for analysis in analyses}
+            intelligence_event_deliveries = [
+                delivery
+                for delivery in deliveries
+                if delivery.channel == "intelligence"
+                and delivery.event_id in analyzed_event_ids
+            ]
+            assert len(intelligence_event_deliveries) >= 2 * len(analyzed_event_ids)
+            assert sum(
+                delivery.pipeline_run_id == result.run_id for delivery in deliveries
+            ) >= 5
             assert all(analysis.cost_usd == Decimal("0.0012000000") for analysis in analyses)
             assert session.scalar(select(func.count()).select_from(ReleaseDNAProfile)) == 2
             assert not session.scalar(
@@ -432,7 +459,112 @@ def test_pipeline_creates_four_views_and_only_dry_run_review_delivery(
     assert second.reports_created == 0
     assert crawler.calls == 2
 
+    engine = create_database_engine(database_url)
+    factory = create_session_factory(engine)
+    try:
+        with factory() as session:
+            deliveries = list(session.scalars(select(NotificationDelivery)).all())
+            assert sum(delivery.channel == "review_desk" for delivery in deliveries) == 4
+            assert sum(delivery.channel == "intelligence" for delivery in deliveries) == (
+                first_intelligence_deliveries
+            )
+    finally:
+        engine.dispose()
+
     status = pipeline_status(database_url)
     assert status["prompt_tokens"] == 240
     assert status["completion_tokens"] == 100
     assert status["cost_usd"] == Decimal("0.0024000000")
+
+
+def test_partial_crawl_records_system_lifecycle_notifications(
+    tmp_path: Path, monkeypatch
+) -> None:
+    database_url = f"sqlite:///{tmp_path / 'partial.sqlite3'}"
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("TELEGRAM_CHANNEL_SYSTEM_LOGS_ID", "@fixture_system_logs")
+    monkeypatch.setenv("TELEGRAM_CHANNEL_REVIEW_DESK_ID", "@fixture_review")
+    config_dir = tmp_path / "config"
+    _write_config(config_dir, database_url)
+    engine = create_database_engine(database_url)
+    Base.metadata.create_all(engine)
+    engine.dispose()
+
+    crawler = _FixtureCrawler(database_url, CrawlRunResult("partial-crawl", 2, 1, 1, 1, 1))
+    pipeline = AutomaticReleasePipeline(
+        config_dir,
+        crawler=crawler,
+        provider=_FixtureProvider(),
+        run_apk_tools=False,
+    )
+    result = asyncio.run(pipeline.run_once())
+
+    assert result.status == "PARTIAL"
+    engine = create_database_engine(database_url)
+    factory = create_session_factory(engine)
+    try:
+        with factory() as session:
+            run = session.get(PipelineRun, result.run_id)
+            assert run is not None and run.status == "PARTIAL"
+            system_deliveries = list(
+                session.scalars(
+                    select(NotificationDelivery).where(
+                        NotificationDelivery.pipeline_run_id == result.run_id,
+                        NotificationDelivery.channel == "system_logs",
+                    )
+                ).all()
+            )
+            assert len(system_deliveries) >= 5
+            assert all(delivery.status == "DRY_RUN" for delivery in system_deliveries)
+    finally:
+        engine.dispose()
+
+
+def test_pipeline_exception_is_persisted_and_notified_without_publication(
+    tmp_path: Path, monkeypatch
+) -> None:
+    database_url = f"sqlite:///{tmp_path / 'failed.sqlite3'}"
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("TELEGRAM_CHANNEL_SYSTEM_LOGS_ID", "@fixture_system_logs")
+    config_dir = tmp_path / "config"
+    _write_config(config_dir, database_url)
+    engine = create_database_engine(database_url)
+    Base.metadata.create_all(engine)
+    engine.dispose()
+
+    def fail_release_query(*_: Any) -> list[Release]:
+        raise RuntimeError("simulated cycle failure")
+
+    monkeypatch.setattr("nicegram_crawler.orchestration._new_releases", fail_release_query)
+    pipeline = AutomaticReleasePipeline(
+        config_dir,
+        crawler=_FixtureCrawler(database_url),
+        provider=_FixtureProvider(),
+        run_apk_tools=False,
+    )
+    with pytest.raises(RuntimeError, match="simulated cycle failure"):
+        asyncio.run(pipeline.run_once())
+
+    engine = create_database_engine(database_url)
+    factory = create_session_factory(engine)
+    try:
+        with factory() as session:
+            run = session.scalar(select(PipelineRun).order_by(PipelineRun.started_at.desc()))
+            assert run is not None and run.status == "FAILED"
+            system_deliveries = list(
+                session.scalars(
+                    select(NotificationDelivery).where(
+                        NotificationDelivery.pipeline_run_id == run.id,
+                        NotificationDelivery.channel == "system_logs",
+                    )
+                ).all()
+            )
+            assert len(system_deliveries) == 3
+            assert all(delivery.status == "DRY_RUN" for delivery in system_deliveries)
+            assert not session.scalar(
+                select(func.count())
+                .select_from(NotificationDelivery)
+                .where(NotificationDelivery.channel == "changelog")
+            )
+    finally:
+        engine.dispose()

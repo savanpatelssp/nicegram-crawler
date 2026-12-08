@@ -14,9 +14,9 @@ Only public URLs are accepted. Embedded URL credentials, local hostnames, and no
 
 ## Telegram
 
-`telegram.yml` contains a publication mode (`DRY_RUN` by default), HTML parse mode, retry attempts, and max delay. The bot token and five channel destinations are environment-only: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHANNEL_CRAWLER_ID`, `TELEGRAM_CHANNEL_SYSTEM_LOGS_ID`, `TELEGRAM_CHANNEL_WATCHTOWER_ID`, `TELEGRAM_CHANNEL_INTELLIGENCE_ID`, and `TELEGRAM_CHANNEL_REVIEW_DESK_ID`. Destinations accept a numeric chat ID or `@channel` username. `TELEGRAM_CHANNEL_CHANGELOG_ID` remains a legacy fallback for the public changelog route. If both public destination variables differ, the new `TELEGRAM_CHANNEL_CRAWLER_ID` value wins and a safe warning is issued without printing either ID.
+`telegram.yml` contains a public `mode` and separate `internal_mode` (both `DRY_RUN` by default), HTML parse mode, retry attempts, and max delay. The bot token and five channel destinations are environment-only: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHANNEL_CRAWLER_ID`, `TELEGRAM_CHANNEL_SYSTEM_LOGS_ID`, `TELEGRAM_CHANNEL_WATCHTOWER_ID`, `TELEGRAM_CHANNEL_INTELLIGENCE_ID`, and `TELEGRAM_CHANNEL_REVIEW_DESK_ID`. Destinations accept a numeric chat ID or `@channel` username. `TELEGRAM_CHANNEL_CHANGELOG_ID` remains a legacy fallback for the public changelog route. If both public destination variables differ, the new `TELEGRAM_CHANNEL_CRAWLER_ID` value wins and a safe warning is issued without printing either ID.
 
-Channel IDs are never included in status output. `nicegram-crawler telegram channels` shows only whether each named destination is configured. Real sends require both `mode: ENABLED` and an explicit `--confirm-live`; approval of a report does not send it.
+Channel IDs are never included in status output. `nicegram-crawler telegram channels` shows only whether each named destination is configured. Internal live delivery requires `internal_mode: ENABLED` and explicit confirmation in manual commands; public changelog delivery requires `mode: ENABLED`, explicit confirmation, human approval, and a matching approved content hash. Internal activation never enables public publishing.
 
 ## Environment
 

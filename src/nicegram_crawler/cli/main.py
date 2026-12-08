@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import signal
 from pathlib import Path
 from typing import Annotated, Any, Literal, NoReturn
@@ -39,6 +40,8 @@ from nicegram_crawler.database.models import (
     ParitySnapshot,
     Release,
     ReleaseDNAProfile,
+    ReportWorkflowEvent,
+    SecurityFinding,
     Snapshot,
     Source,
 )
@@ -63,6 +66,7 @@ from nicegram_crawler.intelligence.search import synthesize_search_query
 from nicegram_crawler.intelligence.security_advisories import sync_android_cargo_lockfile
 from nicegram_crawler.monitoring import CrawlEngine
 from nicegram_crawler.monitoring.apk import cleanup_download, download_official_apk, inspect_apk
+from nicegram_crawler.notifications.dispatch import NotificationDispatcher
 from nicegram_crawler.notifications.formatter import format_channel_message
 from nicegram_crawler.notifications.publisher import (
     PublicationService,
@@ -73,6 +77,7 @@ from nicegram_crawler.notifications.routing import Channel, ChannelRouter
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 console = Console()
+LOGGER = logging.getLogger(__name__)
 app = typer.Typer(no_args_is_help=True, help="Nicegram Crawler foundation and operations CLI.")
 config_app = typer.Typer(no_args_is_help=True, help="Validate project configuration.")
 db_app = typer.Typer(no_args_is_help=True, help="Database migration and status commands.")
@@ -145,6 +150,62 @@ def _engine() -> Engine:
         return create_database_engine(load_runtime_settings().database_url)
     except CrawlerError as exc:
         _fail(str(exc))
+
+
+def _internal_notification_dispatcher() -> NotificationDispatcher | None:
+    try:
+        settings = load_runtime_settings()
+        config = load_telegram_config()
+        return NotificationDispatcher.from_settings(settings, config)
+    except Exception as exc:
+        LOGGER.warning(
+            "Internal Telegram notifications are unavailable (%s).", type(exc).__name__
+        )
+        return None
+
+
+def _notify_review_decision(
+    session: Any,
+    report: ChangelogReport,
+    *,
+    outcome: Literal["APPROVED", "REJECTED"],
+    actor: str,
+    reason: str,
+) -> None:
+    dispatcher = _internal_notification_dispatcher()
+    if dispatcher is None:
+        return
+    try:
+        workflow_event = session.scalar(
+            select(ReportWorkflowEvent)
+            .where(
+                ReportWorkflowEvent.report_id == report.id,
+                ReportWorkflowEvent.to_status == outcome,
+            )
+            .order_by(ReportWorkflowEvent.occurred_at.desc(), ReportWorkflowEvent.id.desc())
+            .limit(1)
+        )
+        if workflow_event is None:
+            return
+        release = session.get(Release, report.release_id)
+        dispatcher.send(
+            session,
+            channel=Channel.REVIEW_DESK,
+            title=f"Report {outcome.lower()} · {report.id}",
+            body=(
+                f"Decision: {outcome}\n"
+                f"Release: {release.version if release else 'unknown'}\n"
+                f"Reviewer: {actor}\n"
+                f"Reason: {reason}"
+            ),
+            notification_key=f"review_decision:{workflow_event.id}",
+            report_id=report.id,
+            source_url=release.source_url if release else None,
+            status=outcome,
+            occurred_at=workflow_event.occurred_at,
+        )
+    except Exception as exc:
+        LOGGER.warning("Review decision notification was skipped (%s).", type(exc).__name__)
 
 
 @app.command()
@@ -774,6 +835,9 @@ def security_record(
                 advisory_url=advisory_url,
             )
             session.commit()
+            dispatcher = _internal_notification_dispatcher()
+            if dispatcher is not None:
+                dispatcher.security_finding(session, row)
         console.print(
             f"Security finding {'stored' if created else 'already stored'} · "
             f"{row.platform} · {row.severity} · status={row.status} · "
@@ -808,6 +872,29 @@ def security_osv_sync(version: str) -> None:
         with factory() as session:
             result = asyncio.run(sync_android_cargo_lockfile(session, version=version))
             session.commit()
+            release_id = session.scalar(
+                select(Release.id).where(
+                    Release.platform == "android", Release.version == result.version
+                )
+            )
+            findings = (
+                list(
+                    session.scalars(
+                        select(SecurityFinding)
+                        .where(
+                            SecurityFinding.release_id == release_id,
+                            SecurityFinding.category == "DEPENDENCY_ADVISORY",
+                        )
+                        .order_by(SecurityFinding.created_at, SecurityFinding.id)
+                    ).all()
+                )
+                if release_id is not None
+                else []
+            )
+            dispatcher = _internal_notification_dispatcher()
+            if dispatcher is not None:
+                for finding in findings:
+                    dispatcher.security_finding(session, finding)
         console.print(
             f"OSV exact-version check complete · Android {result.version} · "
             f"crates.io packages={result.packages_seen} · "
@@ -972,6 +1059,37 @@ def ai_analyze(
             analysis, row = asyncio.run(
                 analyze_and_store(session, event_id, provider, options=options)
             )
+            dispatcher = _internal_notification_dispatcher()
+            event = session.get(ChangeEventRecord, event_id)
+            if dispatcher is not None and event is not None:
+                claim_lines = [
+                    f"• {claim.statement} [{claim.confidence.value}]\n"
+                    f"  Evidence: {', '.join(claim.evidence_ids) or 'none'}"
+                    for claim in analysis.claims
+                ]
+                evidence_refs = tuple(
+                    dict.fromkeys(
+                        reference
+                        for claim in analysis.claims
+                        for reference in claim.evidence_ids
+                    )
+                )[:20]
+                dispatcher.send(
+                    session,
+                    channel=Channel.INTELLIGENCE,
+                    title="AI investigation completed",
+                    body=(
+                        f"Event: {event.category} · {event.platform}\n"
+                        f"Summary: {analysis.summary}\n"
+                        + "\n".join(claim_lines or ["No evidence-backed claims were returned."])
+                    ),
+                    notification_key="ai_analysis_completed",
+                    event_id=event.id,
+                    source_url=event.current_artifact_ref,
+                    evidence_refs=evidence_refs,
+                    status="SUCCEEDED",
+                    occurred_at=row.created_at,
+                )
         console.print(
             f"Analysis [green]stored[/green] · id={row.id} · provider={row.provider} · "
             f"model={row.model} · claims={len(analysis.claims)} · evidence={len(analysis.evidence)}"
@@ -1223,6 +1341,75 @@ def ai_changelog(
                 session, current.id, previous.id if previous else None, artifacts
             )
             session.commit()
+            dispatcher = _internal_notification_dispatcher()
+            if dispatcher is not None:
+                claims_data = artifacts.report_json.get("claims", [])
+                claim_lines: list[str] = []
+                evidence_refs: list[str] = []
+                if isinstance(claims_data, list):
+                    for claim in claims_data:
+                        if not isinstance(claim, dict):
+                            continue
+                        statement = claim.get("statement")
+                        refs = claim.get("evidence_ids", [])
+                        if not isinstance(statement, str):
+                            continue
+                        safe_refs = (
+                            [reference for reference in refs if isinstance(reference, str)]
+                            if isinstance(refs, list)
+                            else []
+                        )
+                        evidence_refs.extend(safe_refs)
+                        claim_lines.append(
+                            f"• {statement}\n  Evidence: {', '.join(safe_refs) or 'none'}"
+                        )
+                generated_body = (
+                    f"Platform: {current.platform}\n"
+                    f"Version: {current.version}\n"
+                    f"Report status: {report.workflow_status}\n"
+                    "Evidence-backed summary: "
+                    f"{artifacts.report_json.get('summary', 'No summary available.')}"
+                )
+                warnings = tuple(
+                    item
+                    for item in artifacts.report_json.get("limitations", [])
+                    if isinstance(item, str)
+                )
+                if not bool(artifacts.report_json["evidence_sufficient"]):
+                    warnings += (
+                        "Evidence is insufficient; approval and public publishing are blocked.",
+                    )
+                dispatcher.send(
+                    session,
+                    channel=Channel.SYSTEM_LOGS,
+                    title="Release report generated",
+                    body=generated_body,
+                    notification_key="release_report_generated",
+                    report_id=report.id,
+                    source_url=current.source_url,
+                    status=report.workflow_status,
+                    warnings=warnings,
+                    occurred_at=report.created_at,
+                )
+                dispatcher.send(
+                    session,
+                    channel=Channel.REVIEW_DESK,
+                    title=f"New release report generated · {current.version}",
+                    body=(
+                        f"{generated_body}\n\n"
+                        f"Evidence summary:\n"
+                        f"{artifacts.report_json.get('summary', 'No summary available.')}\n"
+                        "Findings:\n"
+                        + "\n".join(claim_lines or ["• No evidence-backed findings yet."])
+                    ),
+                    notification_key="report_generated",
+                    report_id=report.id,
+                    source_url=current.source_url,
+                    evidence_refs=tuple(dict.fromkeys(evidence_refs))[:20],
+                    status=report.workflow_status,
+                    warnings=warnings,
+                    occurred_at=report.created_at,
+                )
             report_id = report.id
             enough = bool(artifacts.report_json["evidence_sufficient"])
             markdown = {
@@ -1451,7 +1638,7 @@ def telegram_publish_event(
         route = ChannelRouter(settings).resolve(channel)
     except CrawlerError as exc:
         _fail(str(exc))
-    live = config.mode == "ENABLED" and confirm_live
+    live = config.internal_mode == "ENABLED" and confirm_live
     if live and not settings.telegram_bot_token:
         _fail("Set TELEGRAM_BOT_TOKEN before a confirmed live publication.")
     engine = _engine()
@@ -1521,8 +1708,10 @@ def telegram_publish_event(
                 f"{result.status} · delivery={result.delivery_id} · duplicate={result.duplicate} · "
                 f"attempts={result.attempt_count}"
             )
-        if config.mode == "ENABLED" and not confirm_live:
-            console.print("Live mode is enabled; pass --confirm-live to send. This was a dry-run.")
+        if config.internal_mode == "ENABLED" and not confirm_live:
+            console.print(
+                "Internal live mode is enabled; pass --confirm-live to send. This was a dry-run."
+            )
     except Exception as exc:
         _fail(f"Telegram publication failed ({type(exc).__name__}).")
     finally:
@@ -1534,7 +1723,10 @@ def report_submit_review(
     report_id: str,
     submitted_by: Annotated[str, typer.Option("--submitted-by")] = "cli",
     confirm_live: Annotated[
-        bool, typer.Option("--confirm-live", help="Send only when telegram.yml mode is ENABLED.")
+        bool,
+        typer.Option(
+            "--confirm-live", help="Send only when telegram.yml internal_mode is ENABLED."
+        ),
     ] = False,
 ) -> None:
     """Submit a generated report to Review Desk; default behavior is dry-run."""
@@ -1544,7 +1736,7 @@ def report_submit_review(
         route = ChannelRouter(settings).resolve(Channel.REVIEW_DESK)
     except CrawlerError as exc:
         _fail(str(exc))
-    live = config.mode == "ENABLED" and confirm_live
+    live = config.internal_mode == "ENABLED" and confirm_live
     if live and not settings.telegram_bot_token:
         _fail("Set TELEGRAM_BOT_TOKEN before a confirmed live publication.")
     engine = _engine()
@@ -1624,6 +1816,7 @@ def report_submit_review(
                 route_channel=Channel.REVIEW_DESK,
                 target=route.target,
                 messages=message,
+                notification_key="report_submitted_for_review",
                 dry_run=not live,
                 confirmed=confirm_live,
             )
@@ -1655,6 +1848,13 @@ def report_approve(
                 session, report_id, reviewer=reviewer, reason=reason
             )
             session.commit()
+            _notify_review_decision(
+                session,
+                report,
+                outcome="APPROVED",
+                actor=reviewer,
+                reason=reason,
+            )
         console.print(f"Report {report_id} · status={report.workflow_status} · no message sent")
     except Exception as exc:
         _fail(f"Report approval failed ({type(exc).__name__}).")
@@ -1677,6 +1877,13 @@ def report_reject(
                 session, report_id, reviewer=reviewer, reason=reason
             )
             session.commit()
+            _notify_review_decision(
+                session,
+                report,
+                outcome="REJECTED",
+                actor=reviewer,
+                reason=reason,
+            )
         console.print(f"Report {report_id} · status={report.workflow_status} · no message sent")
     except Exception as exc:
         _fail(f"Report rejection failed ({type(exc).__name__}).")

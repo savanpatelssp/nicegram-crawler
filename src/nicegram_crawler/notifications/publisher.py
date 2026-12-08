@@ -16,7 +16,9 @@ from nicegram_crawler.core.exceptions import DatabaseError, NotificationError
 from nicegram_crawler.database.models import (
     ChangelogReport,
     NotificationDelivery,
+    PipelineRun,
     ReportWorkflowEvent,
+    SecurityFinding,
 )
 from nicegram_crawler.intelligence.review import report_content_sha256
 from nicegram_crawler.notifications.routing import Channel, ChannelRouter
@@ -202,15 +204,19 @@ class PublicationService:
         *,
         event_id: str | None = None,
         report_id: str | None = None,
+        pipeline_run_id: str | None = None,
+        security_finding_id: str | None = None,
         target: str,
         message: str,
         channel: str = "telegram",
         part_index: int = 0,
+        notification_key: str | None = None,
         dry_run: bool = True,
         confirmed: bool = False,
     ) -> DeliveryResult:
-        if (event_id is None) == (report_id is None):
-            raise NotificationError("Exactly one event_id or report_id must be supplied.")
+        references = (event_id, report_id, pipeline_run_id, security_finding_id)
+        if sum(reference is not None for reference in references) != 1:
+            raise NotificationError("Exactly one notification object reference must be supplied.")
         if not dry_run and not confirmed:
             raise NotificationError(
                 "Live Telegram delivery is disabled unless explicitly confirmed."
@@ -226,6 +232,12 @@ class PublicationService:
             raise NotificationError(
                 "Only approved release reports can use the public changelog channel."
             )
+        if security_finding_id is not None and channel != Channel.WATCHTOWER.value:
+            raise NotificationError("Security findings can only be routed to Watchtower.")
+        if notification_key is not None and (
+            not notification_key.strip() or len(notification_key) > 200
+        ):
+            raise NotificationError("Notification idempotency labels must contain 1 to 200 chars.")
         if channel in {Channel.CHANGELOG.value, "telegram"} and report_id is not None:
             report = session.get(ChangelogReport, report_id)
             if report is None:
@@ -248,24 +260,47 @@ class PublicationService:
             report_was_published = report.workflow_status == "PUBLISHED"
         else:
             report_was_published = False
+        if pipeline_run_id is not None and session.get(PipelineRun, pipeline_run_id) is None:
+            raise NotificationError("Pipeline run was not found.")
+        if (
+            security_finding_id is not None
+            and session.get(SecurityFinding, security_finding_id) is None
+        ):
+            raise NotificationError("Security finding was not found.")
         publisher = self.publisher if dry_run else self.live_publisher
         if publisher is None:
             raise NotificationError(
                 "Live Telegram delivery is disabled unless a bot is configured."
             )
-        object_ref = f"event:{event_id}" if event_id else f"report:{report_id}"
-        if channel == "telegram" and part_index == 0:
+        if event_id is not None:
+            object_ref = f"event:{event_id}"
+        elif report_id is not None:
+            object_ref = f"report:{report_id}"
+        elif pipeline_run_id is not None:
+            object_ref = f"pipeline_run:{pipeline_run_id}"
+        else:
+            object_ref = f"security_finding:{security_finding_id}"
+        if channel == "telegram" and part_index == 0 and notification_key is None:
             # Keep existing single-channel idempotency keys stable for compatibility.
             key_input = f"telegram\0{target}\0{object_ref}".encode()
         else:
-            key_input = f"telegram\0{channel}\0{target}\0{object_ref}\0{part_index}".encode()
+            notification_suffix = f"\0{notification_key}" if notification_key else ""
+            key_input = (
+                f"telegram\0{channel}\0{target}\0{object_ref}"
+                f"{notification_suffix}\0{part_index}"
+            ).encode()
         idempotency_key = hashlib.sha256(key_input).hexdigest()
         existing = session.scalar(
             select(NotificationDelivery).where(
                 NotificationDelivery.idempotency_key == idempotency_key
             )
         )
-        if existing is None and channel != "telegram" and part_index == 0:
+        if (
+            existing is None
+            and channel != "telegram"
+            and part_index == 0
+            and notification_key is None
+        ):
             legacy_key = hashlib.sha256(f"telegram\0{target}\0{object_ref}".encode()).hexdigest()
             legacy_delivery = session.scalar(
                 select(NotificationDelivery).where(
@@ -310,6 +345,8 @@ class PublicationService:
         row = existing or NotificationDelivery(
             event_id=event_id,
             report_id=report_id,
+            pipeline_run_id=pipeline_run_id,
+            security_finding_id=security_finding_id,
             channel=channel,
             target=target,
             idempotency_key=idempotency_key,
@@ -343,6 +380,10 @@ class PublicationService:
                 )
         row.channel = channel
         row.target = target
+        row.event_id = event_id
+        row.report_id = report_id
+        row.pipeline_run_id = pipeline_run_id
+        row.security_finding_id = security_finding_id
         row.content_sha256 = content_hash
         row.status = "PENDING"
         row.error_summary = None
@@ -408,9 +449,12 @@ class PublicationService:
         *,
         event_id: str | None = None,
         report_id: str | None = None,
+        pipeline_run_id: str | None = None,
+        security_finding_id: str | None = None,
         route_channel: Channel,
         target: str,
         messages: Sequence[str],
+        notification_key: str | None = None,
         dry_run: bool = True,
         confirmed: bool = False,
     ) -> tuple[DeliveryResult, ...]:
@@ -422,10 +466,13 @@ class PublicationService:
                 session,
                 event_id=event_id,
                 report_id=report_id,
+                pipeline_run_id=pipeline_run_id,
+                security_finding_id=security_finding_id,
                 channel=route_channel.value,
                 part_index=index,
                 target=target,
                 message=message,
+                notification_key=notification_key,
                 dry_run=dry_run,
                 confirmed=confirmed,
             )
@@ -440,7 +487,10 @@ class PublicationService:
         channels: Sequence[Channel],
         event_id: str | None = None,
         report_id: str | None = None,
+        pipeline_run_id: str | None = None,
+        security_finding_id: str | None = None,
         message: str,
+        notification_key: str | None = None,
         dry_run: bool = True,
         confirmed: bool = False,
     ) -> dict[Channel, DeliveryResult]:
@@ -451,9 +501,12 @@ class PublicationService:
                 session,
                 event_id=event_id,
                 report_id=report_id,
+                pipeline_run_id=pipeline_run_id,
+                security_finding_id=security_finding_id,
                 channel=route.channel.value,
                 target=route.target,
                 message=message,
+                notification_key=notification_key,
                 dry_run=dry_run,
                 confirmed=confirmed,
             )

@@ -10,7 +10,7 @@ Set these environment variables in the ignored local `.env` or the service envir
 |---|---|---|
 | `changelog` | `TELEGRAM_CHANNEL_CRAWLER_ID` | Nicegram Crawler public channel; approved release notes only |
 | `system_logs` | `TELEGRAM_CHANNEL_SYSTEM_LOGS_ID` | Execution and infrastructure events |
-| `watchtower` | `TELEGRAM_CHANNEL_WATCHTOWER_ID` | Source, release, and monitoring alerts |
+| `watchtower` | `TELEGRAM_CHANNEL_WATCHTOWER_ID` | Persisted security findings and explicitly flagged security-related file paths |
 | `intelligence` | `TELEGRAM_CHANNEL_INTELLIGENCE_ID` | Technical investigation findings |
 | `review_desk` | `TELEGRAM_CHANNEL_REVIEW_DESK_ID` | Reports awaiting human review |
 
@@ -20,9 +20,9 @@ Set these environment variables in the ignored local `.env` or the service envir
 
 `format_rich_messages` builds Telegram HTML from structured text/tag/link components. It escapes untrusted text, rejects non-HTTP(S) links and credentials in URLs, and splits long messages into valid, independently sized messages without cutting tags or entities. Plain AI strings are treated as text; they are never parsed as trusted HTML. The five channel templates include UTC timestamps, source/evidence attribution, status markers, and an explicit non-affiliation footer.
 
-`config/telegram.yml` remains `mode: DRY_RUN`. Dry-run records intent and makes no Telegram request. Delivery rows include the named channel, target, report/event, content hash, status, attempt count, message ID, and timestamps. Each message part is idempotent within its channel and destination. Failed deliveries can be retried using the same row; a dry-run row can be upgraded to a live attempt without inserting a second row. Telegram `retry_after` and transient failures use the configured bounded retry policy.
+`config/telegram.yml` keeps public `mode: DRY_RUN` and has a separate `internal_mode: DRY_RUN`. Internal pipeline notifications can only use `internal_mode`; changing it never authorizes the public changelog. Dry-run records intent and makes no Telegram request. Delivery rows include the named channel, target, linked event/report/pipeline run/security finding, content hash, status, attempt count, message ID, and timestamps. Each notification part is idempotent within its channel, destination, object, and notification purpose. Failed deliveries can be retried using the same row; a dry-run row can be upgraded to an internal live attempt without inserting a second row. Telegram `retry_after` and transient failures use the configured bounded retry policy.
 
-The automatic scheduler sends or records review notifications only for `review_desk`; it never broadcasts across channels. In `DRY_RUN`, a review notification creates a dry-run delivery row only. If an operator deliberately changes the mode to `ENABLED` and supplies `TELEGRAM_BOT_TOKEN` plus the Review Desk destination, the worker may send that review notification automatically. This does not approve the report or send it to the public Crawler channel. Keep `DRY_RUN` for validation and staging.
+The automatic scheduler routes pipeline and crawl lifecycle, job, and report-generation events to `system_logs`; detected releases, source changes, and successful AI investigations to `intelligence`; actual persisted findings and clearly identified security-related file paths to `watchtower`; and report generation, review submission, approval, and rejection to `review_desk`. Ordinary source changes are not treated as security alerts. Internal delivery failures are recorded where possible and do not fail successful crawl or analysis work. In the default `internal_mode: DRY_RUN`, these messages create dry-run records only. An operator must separately set `internal_mode: ENABLED`, configure the bot and destinations, and explicitly confirm manual sends before any internal channel sends live. This still does not approve a report or authorize the public Crawler channel. Keep both modes at `DRY_RUN` for validation and staging.
 
 ## Report approval
 
@@ -36,7 +36,7 @@ nicegram-crawler reports reject REPORT_ID --reviewer 'Reviewer Name' --reason 'E
 nicegram-crawler telegram publish-approved-report REPORT_ID
 ```
 
-`reports submit-review` moves the report to `PENDING_REVIEW` and records a Review Desk delivery. It is a dry-run under the default mode. The automatic scheduler submits its reports to the same review status and targets only Review Desk. Approve/reject records the supplied reviewer, reason, timestamp, report ID, transition, and a SHA-256 digest of the current report content in the append-only `report_workflow_events` table. Approval checks the digest recorded at submission, and public delivery checks the digest recorded at approval. Editing submitted content blocks approval; submitting the changed content again appends a new `PENDING_REVIEW` audit entry with its new digest. Editing approved content blocks publication. Approval never sends a public message. Public delivery requires `workflow_status=APPROVED`; rejected, pending, and evidence-insufficient reports are blocked both by the CLI and the publisher service. A successful live public send transitions the report to `PUBLISHED`. `telegram publish-report` remains as a compatibility command with the same approval gate.
+`reports submit-review` moves the report to `PENDING_REVIEW` and records a Review Desk delivery. It is a dry-run under the default internal mode. The automatic scheduler submits its reports to the same review status and targets only Review Desk. Approve/reject records the supplied reviewer, reason, timestamp, report ID, transition, and a SHA-256 digest of the current report content in the append-only `report_workflow_events` table, then records a Review Desk decision notification. Approval checks the digest recorded at submission, and public delivery checks the digest recorded at approval. Editing submitted content blocks approval; submitting the changed content again appends a new `PENDING_REVIEW` audit entry with its new digest. Editing approved content blocks publication. Approval never sends a public message. Public delivery requires `workflow_status=APPROVED`; rejected, pending, and evidence-insufficient reports are blocked both by the CLI and the publisher service. A successful live public send transitions the report to `PUBLISHED`. `telegram publish-report` remains as a compatibility command with the same approval gate.
 
 The CLI is intended for trusted operators on a host with protected database access. `--reviewer` is an audit label, not an authentication mechanism; do not expose report-approval commands through an unauthenticated bot or web endpoint.
 
@@ -60,6 +60,15 @@ nicegram-crawler telegram publish-event EVENT_ID --channel watchtower
 4. Run `nicegram-crawler telegram channels`; verify all five rows say configured without displaying the IDs.
 5. Run `nicegram-crawler telegram test`, then `nicegram-crawler telegram test-channel NAME` for each channel. These checks verify bot authentication, destination access, membership, and the permission response without sending messages.
 6. Use `nicegram-crawler telegram preview NAME TITLE BODY` to inspect formatting. Dry-run publication can validate routing and delivery records without contacting Telegram.
-7. Keep live publication disabled until separately authorized. A live send requires both `mode: ENABLED` and the explicit `--confirm-live` option. This implementation did not change the configured mode or send a message.
+7. Keep both modes at `DRY_RUN` until separately authorized. Manual internal sends require `internal_mode: ENABLED` plus `--confirm-live`; public release sends require `mode: ENABLED` plus explicit confirmation and existing human approval. This implementation did not change either mode or send a message.
+
+For safe dry-run verification without touching existing releases or reports, run the isolated pipeline tests and render a local preview:
+
+```bash
+python -m pytest tests/test_notification_dispatch.py tests/test_orchestration.py
+nicegram-crawler telegram preview system_logs 'Pipeline completed' 'Dry-run preview only'
+```
+
+The pipeline tests use temporary databases and fixture crawlers. A real `scheduler run-once` uses its configured database, source list, and snapshot directory, so run it only with an isolated test configuration when validating a deployment.
 
 No real Telegram messages are sent by the test suite. Token values and destination IDs are not printed in command output or delivery errors.

@@ -435,6 +435,12 @@ class NotificationDelivery(Base):
     report_id: Mapped[str | None] = mapped_column(
         ForeignKey("changelog_reports.id", ondelete="CASCADE"), nullable=True
     )
+    pipeline_run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("pipeline_runs.id", ondelete="RESTRICT"), nullable=True
+    )
+    security_finding_id: Mapped[str | None] = mapped_column(
+        ForeignKey("security_findings.id", ondelete="RESTRICT"), nullable=True
+    )
     channel: Mapped[str] = mapped_column(String(40), nullable=False)
     target: Mapped[str] = mapped_column(String(255), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
@@ -449,9 +455,14 @@ class NotificationDelivery(Base):
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     __table_args__ = (
         Index("ix_deliveries_event", "event_id"),
+        Index("ix_deliveries_pipeline_run", "pipeline_run_id"),
+        Index("ix_deliveries_security_finding", "security_finding_id"),
         CheckConstraint(
-            "(event_id IS NOT NULL) != (report_id IS NOT NULL)",
-            name="ck_delivery_event_or_report",
+            "(CASE WHEN event_id IS NOT NULL THEN 1 ELSE 0 END + "
+            "CASE WHEN report_id IS NOT NULL THEN 1 ELSE 0 END + "
+            "CASE WHEN pipeline_run_id IS NOT NULL THEN 1 ELSE 0 END + "
+            "CASE WHEN security_finding_id IS NOT NULL THEN 1 ELSE 0 END) = 1",
+            name="ck_delivery_exactly_one_object",
         ),
     )
 

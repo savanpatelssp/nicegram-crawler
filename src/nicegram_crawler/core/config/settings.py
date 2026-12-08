@@ -191,6 +191,7 @@ class TelegramConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     mode: Literal["DRY_RUN", "ENABLED"] = "DRY_RUN"
+    internal_mode: Literal["DRY_RUN", "ENABLED"] = "DRY_RUN"
     parse_mode: Literal["HTML"] = "HTML"
     max_attempts: int = Field(default=3, ge=1, le=10)
     max_delay_seconds: float = Field(default=30, ge=0, le=300)
