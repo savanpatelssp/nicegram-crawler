@@ -1,24 +1,37 @@
-import os
+import asyncio
 import inspect
+import os
 from pathlib import Path
 
-# Persistent SQLite database location.
-data_dir = Path(".ng-crawler-data")
-data_dir.mkdir(exist_ok=True)
+from alembic import command
+from alembic.config import Config
 
-os.environ.setdefault(
-    "DATABASE_URL",
-    f"sqlite:///{(data_dir / 'ng-crawler.db').resolve()}"
-)
+ROOT = Path(__file__).resolve().parent.parent
+os.chdir(ROOT)
 
-from nicegram_crawler.orchestration import AutomaticReleasePipeline
+# Dedicated persistent database directory for GitHub Actions.
+DATA_DIR = ROOT / ".ng-crawler-data"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+DATABASE_PATH = DATA_DIR / "ng-crawler.db"
+
+os.environ["DATABASE_URL"] = f"sqlite:///{DATABASE_PATH}"
+
+def initialize_database():
+    print("Initializing crawler database...")
+    config = Config(str(ROOT / "alembic.ini"))
+    command.upgrade(config, "head")
+    print("Database migrations completed.")
 
 def main():
+    initialize_database()
+
+    from nicegram_crawler.orchestration import AutomaticReleasePipeline
+
     pipeline = AutomaticReleasePipeline()
     result = pipeline.run_once(force=False, max_jobs=10)
 
     if inspect.isawaitable(result):
-        import asyncio
         result = asyncio.run(result)
 
     print("NG Crawler completed.")
