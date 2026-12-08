@@ -18,7 +18,7 @@ Evidence linkage is a provenance check, not proof that a semantic conclusion is 
 
 Provider-independent HTTP adapters are included for OpenAI, Gemini, Anthropic, OpenAI-compatible chat-completion APIs, and Ollama. Credentials come from `OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, or `AI_PROVIDER_API_KEY`; Ollama can run without a key. Provider/model selection, timeout, retry count, and optional base URL are in `config/ai.yml`. No vendor SDK is required.
 
-Automatic release intelligence is pinned to OpenRouter's OpenAI-compatible endpoint and exact model `deepseek/deepseek-v4-flash-0731`; it refuses a different provider or model rather than silently falling back. `AI_PROVIDER_API_KEY` is required to process queued analysis jobs. The model endpoint supports JSON Schema structured output ([model details](https://openrouter.ai/deepseek/deepseek-v4-flash-0731), [structured outputs](https://openrouter.ai/docs/guides/features/structured-outputs)). OpenRouter's usage response is explicitly enabled with `usage: {include: true}` ([OpenRouter support](https://openrouter.ai/support)). The worker honors bounded request timeouts, transient retries, and `Retry-After`. Provider usage costs are stored when present; inspect totals with `nicegram-crawler ai usage`. Rates are route-dependent and can change; check [OpenRouter pricing](https://openrouter.ai/pricing/) before scheduling.
+Provider-specific usage metadata is collected when supported by the configured endpoint. Usage and reported costs can be inspected with `nicegram-crawler ai usage`.
 
 To manually analyze a collected event or inspect scheduler usage:
 

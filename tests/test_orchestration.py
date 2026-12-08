@@ -249,7 +249,7 @@ def test_release_jobs_cover_only_events_between_release_dates(session) -> None:
 
 class _FixtureProvider:
     provider_id = "openai_compatible"
-    model_id = "deepseek/deepseek-v4-flash-0731"
+    model_id = "openai/gpt-oss-20b"
 
     async def generate_text(self, prompt: str, options: Any) -> ProviderResponse:
         raise AssertionError("The pipeline must request structured analysis.")
@@ -342,8 +342,8 @@ def _write_config(config_dir: Path, database_url: str) -> None:
     (config_dir / "sources.yml").write_text("sources: []\n", encoding="utf-8")
     (config_dir / "ai.yml").write_text(
         "provider: openai_compatible\n"
-        "model: deepseek/deepseek-v4-flash-0731\n"
-        "base_url: https://openrouter.ai/api/v1\n"
+        "model: openai/gpt-oss-20b\n"
+        "base_url: https://api.groq.com/openai/v1\n"
         "request_timeout_seconds: 5\nmax_retries: 0\n"
         "analysis: {require_evidence_for_confirmed_claims: true, "
         "allow_unverified_changelog_claims: false}\n",
@@ -352,23 +352,19 @@ def _write_config(config_dir: Path, database_url: str) -> None:
     (config_dir / "telegram.yml").write_text("mode: DRY_RUN\n", encoding="utf-8")
 
 
-def test_automatic_provider_refuses_a_different_model(tmp_path: Path) -> None:
+def test_automatic_provider_accepts_configured_groq_model(
+    tmp_path: Path, monkeypatch
+) -> None:
     config_dir = tmp_path / "config"
     _write_config(config_dir, f"sqlite:///{tmp_path / 'provider.sqlite3'}")
-    ai_path = config_dir / "ai.yml"
-    ai_path.write_text(
-        ai_path.read_text(encoding="utf-8").replace(
-            "deepseek/deepseek-v4-flash-0731", "some/other-model"
-        ),
-        encoding="utf-8",
-    )
+    monkeypatch.setenv("AI_PROVIDER_API_KEY", "test-groq-key")
 
     provider, _, error = AutomaticReleasePipeline(config_dir)._configured_provider()
 
-    assert provider is None
-    assert error is not None
-    assert "deepseek/deepseek-v4-flash-0731" in error
-    assert "fallback" in error
+    assert error is None
+    assert provider is not None
+    assert provider.provider_id == "openai_compatible"
+    assert provider.model == "openai/gpt-oss-20b"
 
 
 def test_pipeline_routes_events_and_creates_four_views_in_dry_run(

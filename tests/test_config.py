@@ -26,8 +26,8 @@ def test_project_configuration_validates() -> None:
         "telegram",
     }
     assert ai.provider == "openai_compatible"
-    assert ai.model == "deepseek/deepseek-v4-flash-0731"
-    assert str(ai.base_url) == "https://openrouter.ai/api/v1"
+    assert ai.model == "openai/gpt-oss-20b"
+    assert str(ai.base_url) == "https://api.groq.com/openai/v1"
 
 
 def test_invalid_configuration_has_file_context(tmp_path: Path) -> None:

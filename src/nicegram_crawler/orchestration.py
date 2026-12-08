@@ -439,17 +439,7 @@ class AutomaticReleasePipeline:
                 raise AIProviderError("AI provider and model are not configured.")
             if config.provider.lower().replace("-", "_") != "openai_compatible":
                 raise AIProviderError(
-                    "Automatic release intelligence requires the configured "
-                    "OpenRouter-compatible provider."
-                )
-            if str(config.base_url) != "https://openrouter.ai/api/v1":
-                raise AIProviderError(
-                    "Automatic release intelligence requires the OpenRouter API URL."
-                )
-            if config.model != "deepseek/deepseek-v4-flash-0731":
-                raise AIProviderError(
-                    "Automatic release intelligence requires deepseek/deepseek-v4-flash-0731; "
-                    "no model fallback is configured."
+                    "Automatic release intelligence requires an OpenAI-compatible provider."
                 )
             if not settings.ai_provider_api_key:
                 raise AIProviderError("Set AI_PROVIDER_API_KEY to process queued AI jobs.")
