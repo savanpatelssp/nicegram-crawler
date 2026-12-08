@@ -29,7 +29,8 @@ def main():
     from nicegram_crawler.orchestration import AutomaticReleasePipeline
 
     pipeline = AutomaticReleasePipeline()
-    result = pipeline.run_once(force=False, max_jobs=10)
+    # Keep within Groq free-tier limits; process backlog gradually.
+    result = pipeline.run_once(force=False, max_jobs=3)
 
     if inspect.isawaitable(result):
         result = asyncio.run(result)

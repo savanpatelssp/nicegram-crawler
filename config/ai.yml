@@ -2,7 +2,7 @@ provider: openai_compatible
 model: openai/gpt-oss-20b
 base_url: https://api.groq.com/openai/v1
 request_timeout_seconds: 90
-max_retries: 2
+max_retries: 4
 analysis:
   require_evidence_for_confirmed_claims: true
   allow_unverified_changelog_claims: false
