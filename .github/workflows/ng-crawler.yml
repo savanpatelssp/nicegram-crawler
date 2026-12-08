@@ -44,4 +44,5 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_CRAWLER_ID: ${{ secrets.TELEGRAM_CHANNEL_CRAWLER_ID }}
+          AI_PROVIDER_API_KEY: ${{ secrets.AI_PROVIDER_API_KEY }}
         run: uv run python scripts/serverless_worker.py
