@@ -21,7 +21,12 @@ from nicegram_crawler.core.config import (
     load_telegram_config,
     validate_config,
 )
-from nicegram_crawler.core.exceptions import AIProviderError, CrawlerError, PipelineBusyError
+from nicegram_crawler.core.exceptions import (
+    AIProviderError,
+    CrawlerError,
+    EvidenceValidationError,
+    PipelineBusyError,
+)
 from nicegram_crawler.database.models import (
     AIAnalysis,
     ChangeEventRecord,
@@ -276,13 +281,12 @@ class AutomaticReleasePipeline:
                     )
                 except Exception as exc:
                     partial = True
-                    detail = (
-                        str(exc)
-                        if isinstance(exc, AIProviderError)
-                        else type(exc).__name__
-                    )
+                    if isinstance(exc, (AIProviderError, EvidenceValidationError)):
+                        detail = str(exc)
+                    else:
+                        detail = type(exc).__name__
                     safe_error = (
-                        f"Pipeline job failed ({type(exc).__name__}): {detail}"
+                        f"Pipeline job failed ({type(exc).__name__}): {detail}"[:1000]
                     )
                     _fail_job(factory, job_id, safe_error)
                     run_error = run_error or safe_error

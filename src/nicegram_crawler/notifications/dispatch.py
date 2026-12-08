@@ -119,7 +119,9 @@ class NotificationDispatcher:
         except Exception as exc:
             session.rollback()
             LOGGER.warning(
-                "Internal Telegram notification failed or was skipped.",
+                "Internal Telegram notification failed or was skipped (%s: %s).",
+                type(exc).__name__,
+                _redact_text(str(exc))[:300],
                 extra={"channel": channel.value, "error_type": type(exc).__name__},
             )
             return ()

@@ -166,7 +166,8 @@ async def investigate_change_with_response(
     )
     if response.structured_data is None:
         raise EvidenceValidationError("AI provider did not return structured analysis data.")
-    parsed = validate_analysis(response.structured_data)
+    normalized = _normalize_provider_payload(response.structured_data)
+    parsed = validate_analysis(normalized)
     known = {item.id: item for item in evidence}
     returned = {item.id for item in parsed.evidence}
     if returned - known.keys():
@@ -259,3 +260,57 @@ def _evidence_excerpt(metadata: dict[str, Any]) -> str | None:
     if not metadata:
         return None
     return json.dumps(metadata, ensure_ascii=False, sort_keys=True, default=str)[:6_000]
+
+
+def _normalize_provider_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Coerce common model shape drift into the strict schema without inventing evidence."""
+    data = dict(payload)
+    data.setdefault("summary", "")
+    data.setdefault("claims", [])
+    data.setdefault("evidence", [])
+    if not isinstance(data.get("claims"), list):
+        data["claims"] = []
+    if not isinstance(data.get("evidence"), list):
+        data["evidence"] = []
+    normalized_claims: list[dict[str, Any]] = []
+    for index, claim in enumerate(data["claims"]):
+        if not isinstance(claim, dict):
+            continue
+        item = dict(claim)
+        item.setdefault("claim_id", f"claim-{index + 1}")
+        item.setdefault("statement", "")
+        item.setdefault("classifications", ["UNKNOWN"])
+        item.setdefault("confidence", "UNKNOWN")
+        item.setdefault("verification_status", "UNVERIFIED")
+        item.setdefault("explanation", "")
+        item.setdefault("evidence_ids", [])
+        if not isinstance(item.get("classifications"), list):
+            item["classifications"] = ["UNKNOWN"]
+        if not isinstance(item.get("evidence_ids"), list):
+            item["evidence_ids"] = []
+        # Models sometimes return evidence objects/ints; keep only string IDs.
+        item["evidence_ids"] = [str(v) for v in item["evidence_ids"] if isinstance(v, (str, int))]
+        if isinstance(item.get("confidence"), str):
+            item["confidence"] = item["confidence"].upper()
+        if isinstance(item.get("verification_status"), str):
+            item["verification_status"] = item["verification_status"].upper()
+        normalized_claims.append(item)
+    data["claims"] = normalized_claims
+
+    normalized_evidence: list[dict[str, Any]] = []
+    for evidence in data["evidence"]:
+        if not isinstance(evidence, dict):
+            continue
+        item = dict(evidence)
+        for key in ("source_uri", "sha256", "excerpt", "kind", "description", "id"):
+            item.setdefault(key, None)
+        if item.get("kind") is None:
+            item["kind"] = "unknown"
+        if item.get("description") is None:
+            item["description"] = ""
+        if item.get("id") is None:
+            continue
+        item["id"] = str(item["id"])
+        normalized_evidence.append(item)
+    data["evidence"] = normalized_evidence
+    return data

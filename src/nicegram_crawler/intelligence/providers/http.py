@@ -87,6 +87,7 @@ class JSONHTTPProvider(ABC):
                             continue
                     if response.status_code >= 400:
                         detail = ""
+                        failed_generation = None
                         try:
                             error_payload = response.json()
                             error = error_payload.get("error")
@@ -96,20 +97,45 @@ class JSONHTTPProvider(ABC):
                                     or error.get("code")
                                     or error.get("type")
                                 )
+                                fg = error.get("failed_generation")
+                                if isinstance(fg, str):
+                                    failed_generation = fg
                             elif isinstance(error, str):
                                 candidate = error
                             else:
                                 candidate = error_payload.get("message")
+                            if isinstance(error_payload.get("failed_generation"), str):
+                                failed_generation = error_payload["failed_generation"]
 
                             if isinstance(candidate, str):
                                 detail = " ".join(candidate.split())
                                 if self.api_key:
-                                    detail = detail.replace(
-                                        self.api_key, "[REDACTED]"
-                                    )
+                                    detail = detail.replace(self.api_key, "[REDACTED]")
                                 detail = detail[:400]
                         except ValueError:
                             pass
+
+                        # Groq sometimes returns 400 for malformed model JSON; retry once.
+                        if (
+                            response.status_code == 400
+                            and attempt < options.max_retries
+                            and "validate json" in detail.lower()
+                        ):
+                            await asyncio.sleep(
+                                _retry_delay(None, attempt, options.max_retry_delay_seconds)
+                            )
+                            continue
+                        if (
+                            failed_generation
+                            and schema is not None
+                            and attempt < options.max_retries
+                        ):
+                            # Groq may return failed_generation for malformed JSON; retry once.
+
+                            await asyncio.sleep(
+                                _retry_delay(None, attempt, options.max_retry_delay_seconds)
+                            )
+                            continue
 
                         suffix = f": {detail}" if detail else ""
                         raise AIProviderError(
@@ -207,6 +233,22 @@ class OpenAICompatibleProvider(OpenAIProvider):
         url, headers, body = super()._request(prompt, schema)
         if self.base_url == "https://openrouter.ai/api/v1":
             body["usage"] = {"include": True}
+        # Groq free tier can be strict/fragile with json_schema; prefer json_object and
+        # enforce schema via prompt+validation. Keeps requests within free-tier behavior.
+        if schema is not None and self.base_url and "api.groq.com" in self.base_url:
+            body["response_format"] = {"type": "json_object"}
+            body.setdefault("messages", [])
+            body["messages"] = [
+                {
+                    "role": "system",
+                    "content": (
+                        "Return ONLY a valid JSON object matching this schema. "
+                        "No markdown, no extra keys. Schema: "
+                        + json.dumps(schema, ensure_ascii=False)
+                    ),
+                },
+                *body["messages"],
+            ]
         return url, headers, body
 
 

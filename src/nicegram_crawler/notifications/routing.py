@@ -42,6 +42,13 @@ class ChannelRouter:
             value = getattr(self._settings, field)
             if value:
                 return ChannelRoute(channel, value)
+        # Safe fallback: internal channels can reuse the main crawler channel when a
+        # dedicated channel is not configured. Public changelog never falls back.
+        if channel is not Channel.CHANGELOG:
+            for fallback in ("telegram_channel_crawler_id", "telegram_channel_changelog_id"):
+                value = getattr(self._settings, fallback, None)
+                if value:
+                    return ChannelRoute(channel, value)
         variables = ", ".join(field.upper() for field in ENVIRONMENT_FIELDS[channel])
         raise NotificationError(
             f"Telegram destination for {channel.value} is not configured ({variables})."
